@@ -633,3 +633,19 @@ def test_none_ev_reproduces_previous_results():
         rtol=0,
         atol=1e-9,
     )
+
+
+def test_ev_community_charging_counts_towards_the_buy_limit():
+    ev = make_ev(idx_4, [1, 0, 0, 1], [0, 1, 1, 0])
+    ecc = make_ecc(
+        idx_4,
+        ev,
+        supplier=[1] * 4,
+        community_market_prices={"heerlen": series([0.2] * 4, idx_4)},
+        community_buy_limits={"heerlen": series([0.5, 0, 0, 0.5], idx_4)},
+        allow_community_to_home=True,
+    )
+    ecc.optimize(solver=SOLVER)
+    from_community = ecc.get_ev_timeseries_df()["charge_from_community"]
+    assert (from_community.to_numpy() <= np.array([0.5, 0, 0, 0.5]) + 1e-6).all()
+    assert from_community.sum() < 2 - 1e-6

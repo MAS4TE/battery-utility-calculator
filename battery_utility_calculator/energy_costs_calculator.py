@@ -61,6 +61,8 @@ class EnergyCostCalculator:
         eeg_prices: pd.Series,
         wholesale_market_prices: pd.Series,
         community_market_prices: dict[str, pd.Series] | None = None,
+        community_buy_limits: dict[str, pd.Series] | None = None,
+        community_sell_limits: dict[str, pd.Series] | None = None,
         hours_per_timestep: int | float = 1,
         storage_use_cases: list[str] = ["eeg", "wholesale", "community", "home"],
         allow_community_to_home: bool = True,
@@ -94,6 +96,8 @@ class EnergyCostCalculator:
             supplier_prices (pd.Series): The grid prices for the optimization. Values should be in EUR per kWh. Index has to be pd.DateTimeIndex.
             eeg_prices (pd.Series): The EEG prices for the optimization. Values should be in EUR per kWh. Index has to be pd.DateTimeIndex.
             community_market_prices (dict[str, pd.Series] | None): Community market prices per location. ``None`` or an empty dict disables the community market (flows indexed by ``my_location`` at zero). Otherwise keys must be present in ``grid_fee_between_locations``. Values in EUR per kWh with pd.DateTimeIndex. NaN marks a timestep without trading at that location: every flow from and to that community market is fixed to zero there.
+            community_buy_limits (dict[str, pd.Series] | None): Upper bound on what may be bought from a community market per timestep, in kWh per timestep (energy, not power), keyed by location like ``community_market_prices``. Covers every flow out of that market: to the home, into the storage and into an electric vehicle. ``None`` or a location left out means no bound. Same index as the other timeseries, finite and not negative.
+            community_sell_limits (dict[str, pd.Series] | None): Upper bound on what may be sold to a community market per timestep, in kWh per timestep, keyed by location. Covers every flow into that market: from the PV system and from the storage. Same rules as ``community_buy_limits``.
             wholesale_market_prices (pd.Series): The wholesale market prices for the optimization. Values should be in EUR per kWh. Index has to be pd.DateTimeIndex.
             hours_per_timestep (int | float): Duration of each timestep in hours (e.g. 0.25 for 15 minutes). Used to convert kW inputs to kWh and to cap storage charge/discharge energy per step.
             is_rented_storage (bool): If True, grid fees apply to tenant flows when using someone else's storage (buyer). If False, only external imports into storage are charged (storage provider / seller); then ``storage_location`` must equal ``my_location``. Imports from a community market straight to the home bypass the storage and are charged in both cases.
@@ -167,6 +171,12 @@ class EnergyCostCalculator:
             self.__prepare_community_market_prices__(community_market_prices)
         )
         self.has_community_market = bool(self.community_market_prices)
+        self.community_buy_limits = self.__prepare_community_limits__(
+            community_buy_limits, "community_buy_limits"
+        )
+        self.community_sell_limits = self.__prepare_community_limits__(
+            community_sell_limits, "community_sell_limits"
+        )
         # timesteps per location in which the community market does not trade,
         # filled from the NaN in the prices while the indices are checked
         self.community_trading_blocked: dict[str, list[int]] = {}
@@ -262,6 +272,30 @@ class EnergyCostCalculator:
             prepared[normalized_location] = series.copy()
 
         return prepared, sorted(prepared.keys())
+
+    def __prepare_community_limits__(
+        self, limits: dict[str, pd.Series] | None, name: str
+    ) -> dict[str, pd.Series]:
+        """Volume limits per community market location, checked against the prices."""
+        if not limits:
+            return {}
+        if not isinstance(limits, dict):
+            raise TypeError(f"{name} has to be a dict[str, pd.Series] or None.")
+
+        prepared: dict[str, pd.Series] = {}
+        for location, series in limits.items():
+            normalized_location = self.__normalize_location__(
+                location, allowed_locations=set(self.grid_fee_between_locations.keys())
+            )
+            if normalized_location not in self.community_market_prices:
+                raise ValueError(
+                    f"{name}['{location}'] given, but there is no community market "
+                    "price for that location."
+                )
+            if not isinstance(series, pd.Series):
+                raise TypeError(f"{name}['{location}'] has to be a pd.Series.")
+            prepared[normalized_location] = series.copy()
+        return prepared
 
     def __prepare_grid_fee_between_locations__(
         self,
@@ -448,6 +482,24 @@ class EnergyCostCalculator:
                 # the objective as a coefficient, so it must not stay NaN
                 prepared_community[location] = series.fillna(0.0)
             self.community_market_prices = prepared_community
+
+        for name in ("community_buy_limits", "community_sell_limits"):
+            prepared_limits: dict[str, pd.Series] = {}
+            for location, series in getattr(self, name).items():
+                label = f"{name}['{location}']"
+                if not isinstance(series.index, pd.DatetimeIndex):
+                    raise TypeError(f"Index of {label} has to be pd.DateTimeIndex!")
+                if not indices_match(series.index, ref_index):
+                    raise ValueError(
+                        "All timeseries indices must be identical.\n"
+                        + describe_index_mismatch(ref_index, series.index, "demand", label)
+                    )
+                check_finite(series, label)
+                if (series < 0).any():
+                    raise ValueError(f"{label} contains negative values.")
+                series.index = new_index
+                prepared_limits[location] = series
+            setattr(self, name, prepared_limits)
 
         if self.has_ev:
             ev = self.electric_vehicle
@@ -993,6 +1045,39 @@ class EnergyCostCalculator:
 
         if self.has_ev:
             self.__set_ev_constraints__()
+
+        # what one household may buy from or sell to a community market per
+        # timestep, summed over every flow that crosses it
+        def restrict_community_buying(model, timestep, location):
+            bought = (
+                model.community_to_home[timestep, location]
+                + model.community_to_storage_for_home[timestep, location]
+                + model.community_to_storage_for_community[timestep, location]
+            )
+            # the EV flow only exists when an electric vehicle is modelled
+            if hasattr(model, "community_to_ev"):
+                bought = bought + model.community_to_ev[timestep, location]
+            return bought <= float(self.community_buy_limits[location].iloc[timestep])
+
+        def restrict_community_selling(model, timestep, location):
+            sold = (
+                model.pv_to_community[timestep, location]
+                + model.storage_to_community[timestep, location]
+            )
+            return sold <= float(self.community_sell_limits[location].iloc[timestep])
+
+        if self.community_buy_limits:
+            self.model.community_buy_limit = pyo.Constraint(
+                self.timesteps,
+                sorted(self.community_buy_limits),
+                rule=restrict_community_buying,
+            )
+        if self.community_sell_limits:
+            self.model.community_sell_limit = pyo.Constraint(
+                self.timesteps,
+                sorted(self.community_sell_limits),
+                rule=restrict_community_selling,
+            )
 
         log.info("Model constraints set up successfully.")
 
