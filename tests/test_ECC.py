@@ -1871,3 +1871,106 @@ def test_ECC_nan_outside_the_community_market_is_still_rejected():
         community_gap_calculator(
             supplier_prices=pd.Series([0.30, np.nan, 0.30], index=idx_3)
         )
+
+
+def community_limit_calculator(**overrides) -> EnergyCostCalculator:
+    """Community market cheaper than the supplier and dearer than feed-in, open throughout."""
+    kwargs = dict(
+        storage=None,
+        eeg_prices=pd.Series([0.0, 0.0, 0.0], index=idx_3),
+        wholesale_market_prices=pd.Series([0.0, 0.0, 0.0], index=idx_3),
+        community_market_prices=community_prices(idx_3, values=[0.05, 0.05, 0.05]),
+        supplier_prices=pd.Series([0.30, 0.30, 0.30], index=idx_3),
+        solar_generation=pd.Series([0.0, 0.0, 0.0], index=idx_3),
+        demand=pd.Series([1.0, 1.0, 1.0], index=idx_3),
+        allow_pv_to_wholesale=False,
+    )
+    kwargs.update(overrides)
+    return EnergyCostCalculator(**kwargs)
+
+
+def test_ECC_community_buy_limit_caps_buying():
+    calculator = community_limit_calculator(
+        community_buy_limits=community_prices(idx_3, values=[0.4, 1.5, 0.0]),
+    )
+    costs = calculator.optimize(solver="appsi_highs")
+    coverage = calculator.get_demand_coverage_timeseries_df()
+
+    assert coverage["from_community"].tolist() == pytest.approx([0.4, 1.0, 0.0])
+    assert coverage["from_grid"].tolist() == pytest.approx([0.6, 0.0, 1.0])
+    assert np.isclose(costs, -(1.4 * 0.05 + 1.6 * 0.30))
+
+
+def test_ECC_community_buy_limit_includes_charging_the_storage():
+    # buying for the storage counts towards the same limit as buying for the home
+    calculator = community_limit_calculator(
+        storage=Storage(
+            id=0, c_rate=1, volume=2, charge_efficiency=1, discharge_efficiency=1
+        ),
+        community_market_prices=community_prices(idx_3, values=[0.01, 0.50, 0.50]),
+        supplier_prices=pd.Series([0.50, 0.50, 0.50], index=idx_3),
+        community_buy_limits=community_prices(idx_3, values=[1.5, 0.0, 0.0]),
+        storage_use_cases=["home"],
+    )
+    calculator.optimize(solver="appsi_highs")
+    flows = calculator.get_energy_flows()
+
+    bought = flows["community_to_home"] + flows["community_to_storage"]
+    assert bought.iloc[0] == pytest.approx(1.5)
+    assert bought.iloc[1:].tolist() == pytest.approx([0.0, 0.0])
+
+
+def test_ECC_community_sell_limit_caps_selling():
+    calculator = community_limit_calculator(
+        solar_generation=pd.Series([2.0, 2.0, 2.0], index=idx_3),
+        demand=pd.Series([0.0, 0.0, 0.0], index=idx_3),
+        community_sell_limits=community_prices(idx_3, values=[0.5, 3.0, 0.0]),
+    )
+    calculator.optimize(solver="appsi_highs")
+    pv_usage = calculator.get_solar_generation_timeseries_df()
+
+    assert pv_usage["to_community"].tolist() == pytest.approx([0.5, 2.0, 0.0])
+
+
+def test_ECC_community_limits_are_per_location():
+    calculator = community_limit_calculator(
+        community_market_prices={
+            "aachen": pd.Series([0.05, 0.05, 0.05], index=idx_3),
+            "juelich": pd.Series([0.05, 0.05, 0.05], index=idx_3),
+        },
+        grid_fee_between_locations={
+            "aachen": {"juelich": 0.0},
+            "juelich": {"aachen": 0.0},
+        },
+        community_buy_limits={"aachen": pd.Series([0.0, 0.0, 0.0], index=idx_3)},
+    )
+    calculator.optimize(solver="appsi_highs")
+    coverage = calculator.get_demand_coverage_timeseries_df()
+
+    assert coverage["from_community_aachen"].tolist() == pytest.approx([0.0, 0.0, 0.0])
+    assert coverage["from_community_juelich"].tolist() == pytest.approx([1.0, 1.0, 1.0])
+
+
+def test_ECC_community_limit_without_price_is_rejected():
+    with pytest.raises(ValueError, match="no community market price"):
+        community_limit_calculator(
+            community_buy_limits={"juelich": pd.Series([1.0, 1.0, 1.0], index=idx_3)},
+            grid_fee_between_locations={
+                "aachen": {"juelich": 0.0},
+                "juelich": {"aachen": 0.0},
+            },
+        )
+
+
+def test_ECC_community_limit_must_not_be_negative():
+    with pytest.raises(ValueError, match="negative"):
+        community_limit_calculator(
+            community_sell_limits=community_prices(idx_3, values=[1.0, -0.1, 1.0]),
+        )
+
+
+def test_ECC_community_limit_must_not_be_nan():
+    with pytest.raises(ValueError, match="NaN"):
+        community_limit_calculator(
+            community_buy_limits=community_prices(idx_3, values=[1.0, np.nan, 1.0]),
+        )
