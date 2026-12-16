@@ -555,13 +555,21 @@ def test_worth_distribution_passes_ev_through():
     ).all()
 
 
-def test_max_green_energy_counts_pv_into_ev():
-    ev = make_ev(idx_4, [1, 0, 0, 1], [0, 1.5, 1.5, 0])
-    ecc = make_ecc(idx_4, ev, solar=[5, 0, 0, 0], eeg=[1] * 4, goal="max_green_energy")
+def test_max_green_energy_charges_ev_in_clean_hours():
+    ev = make_ev(idx_4, [1, 1, 0, 1], [0, 0, 2, 0])
+    ecc = make_ecc(
+        idx_4,
+        ev,
+        supplier=[0.3] * 4,
+        goal="max_green_energy",
+        co2_intensity=series([500, 100, 500, 500], idx_4),
+    )
     ecc.optimize(solver=SOLVER)
-    # all PV ends up in the car, even beyond what driving needs
-    assert np.isclose(ecc.get_ev_timeseries_df()["charge_from_pv"].sum(), 5, atol=1e-6)
-    assert np.isclose(ecc.get_cashflows()["eeg"], 0, atol=1e-6)
+    ev_df = ecc.get_ev_timeseries_df()
+    # the driven 2 kWh are recharged in the clean hour only
+    assert np.isclose(ev_df["charge_from_supplier"].iloc[1], 2, atol=1e-6)
+    assert np.isclose(ev_df["charge_from_supplier"].sum(), 2, atol=1e-6)
+    assert np.isclose(ecc.co2_emissions, 200, atol=1e-4)
 
 
 # ---------------------------------------------------------------------------
