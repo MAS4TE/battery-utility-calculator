@@ -9,6 +9,7 @@ import pandas as pd
 import plotly.express as px
 import plotly.graph_objects as go
 import pyomo.environ as pyo
+import requests
 
 from battery_utility_calculator import Storage
 from battery_utility_calculator.electric_vehicle import ElectricVehicle
@@ -82,6 +83,7 @@ class EnergyCostCalculator:
         storage_location: str | None = None,
         eeg_eligible: bool = True,
         goal: str = "max_cashflow",
+        co2_intensity: pd.Series | None = None,
         discharge_penalty_per_kwh: float = 1e-6,
         cycle_cost_per_kwh: float = 0.0,
         electric_vehicle: ElectricVehicle | None = None,
@@ -190,6 +192,7 @@ class EnergyCostCalculator:
             )
         self.eeg_eligible = eeg_eligible
         self.goal = goal
+        self.co2_intensity = co2_intensity
         self.discharge_penalty_per_kwh = discharge_penalty_per_kwh
         self.cycle_cost_per_kwh = cycle_cost_per_kwh
 
@@ -222,6 +225,9 @@ class EnergyCostCalculator:
         if self.goal == "max_cashflow":
             self.__set_max_cashflow_objective__()
         elif self.goal == "max_green_energy":
+            if self.co2_intensity is None:
+                log.info("No CO2 intensity provided - retrieving from Frauenhofer...")
+                self.__retrieve_co2_intensity__()
             self.set_max_green_energy_objective()
 
     def __normalize_location__(
@@ -331,6 +337,63 @@ class EnergyCostCalculator:
 
         return normalized_fees
 
+    def __infer_date__(self, date) -> pd.Timestamp:
+        """Timestamp in UTC; a naive timestamp is taken as UTC."""
+        date = pd.Timestamp(date)
+        if date.tzinfo is None:
+            return date.tz_localize("UTC")
+        return date.tz_convert("UTC")
+
+    def __retrieve_co2_intensity__(self):
+        start = self.__infer_date__(self.original_start)
+        end = self.__infer_date__(self.original_end) + pd.Timedelta(days=1)
+        url = (
+            "https://api.co2map.de/ConsumptionIntensityHistorical/"
+            f"?state=NW&country=DE&start={start:%Y-%m-%d}&end={end:%Y-%m-%d}"
+        )
+        try:
+            r = requests.get(url=url, timeout=30)
+            r.raise_for_status()
+            data = r.json()["Consumption-based Intensity (historical)"]
+        except (requests.RequestException, KeyError, ValueError) as err:
+            raise RuntimeError(f"Could not retrieve CO2 intensity from {url}") from err
+        if not data:
+            raise RuntimeError(f"No CO2 intensity data returned for {url}")
+
+        df = pd.DataFrame(data, columns=["time", "co2"])
+        hourly = pd.Series(
+            df["co2"].astype(float).to_numpy(),
+            index=pd.to_datetime(df["time"], utc=True),
+        )  # g/kWh
+
+        # bring the hourly values onto the model index
+        model_index = pd.DatetimeIndex(
+            [self.__infer_date__(t) for t in self.original_index]
+        )
+        if self.hours_per_timestep <= 1:
+            # hourly value holds for every sub-step within that hour
+            co2 = (
+                hourly.reindex(hourly.index.union(model_index))
+                .ffill()
+                .reindex(model_index)
+            )
+        else:
+            co2 = hourly.resample(
+                f"{self.hours_per_timestep}h", origin=model_index[0]
+            ).mean()
+            co2 = co2.reindex(model_index)
+
+        if co2.isna().any():
+            missing = model_index[co2.isna().to_numpy()]
+            raise ValueError(
+                f"CO2 intensity missing for {len(missing)} timesteps, first at {missing[0]}"
+            )
+
+        # positional index like all other prepared timeseries
+        self.co2_intensity = pd.Series(
+            co2.to_numpy(), index=pd.RangeIndex(len(self.timesteps))
+        )
+
     def grid_fee_rate(self, from_location: str, to_location: str) -> float:
         return float(self.grid_fee_between_locations[from_location][to_location])
 
@@ -431,7 +494,12 @@ class EnergyCostCalculator:
         check_finite(self.demand, "demand")
 
         self.original_index = ref_index
+        self.original_start = self.original_index[0]
+        self.original_end = self.original_index[-1]
         new_index = pd.RangeIndex(len(ref_index))
+
+        if self.co2_intensity is not None:
+            attrs.append("co2_intensity")
 
         self.demand.index = new_index
         # ensure all indices match the reference
@@ -492,7 +560,9 @@ class EnergyCostCalculator:
                 if not indices_match(series.index, ref_index):
                     raise ValueError(
                         "All timeseries indices must be identical.\n"
-                        + describe_index_mismatch(ref_index, series.index, "demand", label)
+                        + describe_index_mismatch(
+                            ref_index, series.index, "demand", label
+                        )
                     )
                 check_finite(series, label)
                 if (series < 0).any():
@@ -1174,9 +1244,7 @@ class EnergyCostCalculator:
         ]
         return by_location, aggregate
 
-    def __set_max_cashflow_objective__(self):
-        log.info("Setting up model objective...")
-
+    def __max_cashflow_expr__(self):
         cashflows = self.calculate_cashflows(use_values=False)
         community_cf = cashflows["community"]
         supplier_cf = cashflows["supplier"]
@@ -1198,8 +1266,15 @@ class EnergyCostCalculator:
         if self.has_ev:
             expr = expr + cashflows["ev_public_charging"]
 
+        return expr
+
+    def __set_max_cashflow_objective__(self):
+        log.info("Setting up model objective...")
+
         # maximize sum of cashflows
-        self.model.objective = pyo.Objective(expr=expr, sense=pyo.maximize)
+        self.model.objective = pyo.Objective(
+            expr=self.__max_cashflow_expr__(), sense=pyo.maximize
+        )
 
         log.info("Model objective set up successfully.")
 
@@ -1465,49 +1540,30 @@ class EnergyCostCalculator:
         total_discharge = self.__storage_discharge_total__(use_values=use_values)
         return self.cycle_cost_per_kwh * total_discharge
 
-    def set_max_green_energy_objective(self):
-        """Set objective to maximize PV self-consumption.
-
-        This objective favors using PV generation for the household either
-        immediately (`pv_to_home`) or by storing PV specifically intended
-        for home use (`pv_to_storage[..., 'home']`). If the 'home'
-        use-case is not present the objective will only maximize
-        `pv_to_home`.
-        """
-        log.info("Setting up green-energy objective (maximize PV self-consumption)...")
-
-        # maximize direct PV consumption (kWh per timestep)
-        expr = sum(self.model.pv_to_home[timestep] for timestep in self.timesteps)
-
-        # include PV charged to storage for later home use when 'home' use-case exists
+    def __co2_expr__(self):
+        """CO2 emissions of all supplier imports (g, as co2_intensity is in g/kWh)."""
+        ci = self.co2_intensity
+        expr = sum(self.model.supplier_to_home[t] * ci[t] for t in self.timesteps)
         if "home" in self.storage_use_cases:
             expr = expr + sum(
-                self.model.pv_to_storage[timestep, "home"]
-                for timestep in self.timesteps
+                self.model.supplier_to_storage[t] * ci[t] for t in self.timesteps
             )
-
-        # PV charged into the household's EV is self-consumption as well
         if self.has_ev:
             expr = expr + sum(
-                self.model.pv_to_ev[timestep] for timestep in self.timesteps
+                self.model.supplier_to_ev[t] * ci[t] for t in self.timesteps
             )
+        return expr
 
-        cashflows = self.calculate_cashflows()
-        eeg_cf = cashflows["eeg"]
-        community_cf = cashflows["community"]
-        supplier_cf = cashflows["supplier"]
-        wholesale_cf = cashflows["wholesale"]
-        grid_fee_cf = cashflows["grid_fees"]
-        total_cashflow = (
-            eeg_cf + supplier_cf + community_cf + wholesale_cf + grid_fee_cf
+    def set_max_green_energy_objective(self):
+        """Stage 1 objective: minimise CO2 emissions of supplier imports.
+
+        Community energy counts as CO2-free (only green power may be traded on
+        the C-EOM); the wholesale bucket only trades back to wholesale.
+        """
+        log.info("Setting up green-energy objective (minimise CO2 emissions)...")
+        self.model.objective = pyo.Objective(
+            expr=self.__co2_expr__(), sense=pyo.minimize
         )
-        if self.has_ev:
-            total_cashflow = total_cashflow + cashflows["ev_public_charging"]
-
-        expr = expr + epsilon * total_cashflow
-
-        self.model.objective = pyo.Objective(expr=expr, sense=pyo.maximize)
-
         log.info("Green-energy objective set up successfully.")
 
     def calculate_costs(self) -> float:
@@ -1561,22 +1617,52 @@ class EnergyCostCalculator:
         # ensure all entries are floats
         return {k: float(v) for k, v in raw.items()}
 
-    def optimize(self, solver: str = "gurobi", tee: bool = False):
-        optimizer = pyo.SolverFactory(
-            solver,
-        )
-
+    def __solve__(self, optimizer, solver: str, tee: bool) -> None:
         results = optimizer.solve(self.model, tee=tee)
-
         condition = results.solver.termination_condition
+
         if condition != pyo.TerminationCondition.optimal:
             raise RuntimeError(
                 f"Solver '{solver}' found no optimal solution: {condition}"
             )
 
+    def optimize(self, solver: str = "gurobi", tee: bool = False):
+        optimizer = pyo.SolverFactory(
+            solver,
+        )
+
+        if self.goal == "max_cashflow":
+            self.__solve__(optimizer, solver, tee)
+
+        elif self.goal == "max_green_energy":
+            if self.is_optimized:
+                raise RuntimeError(
+                    "max_green_energy can only be optimized once per instance."
+                )
+            co2_expr = self.__co2_expr__()
+
+            # stage 1: minimise CO2
+            self.__solve__(optimizer, solver, tee)
+            e_star = pyo.value(co2_expr)
+
+            # stage 2: maximise cashflow, keeping the CO2 optimum
+            delta = 1e-6 * max(1.0, abs(e_star))
+            self.model.objective.deactivate()
+            self.model.co2_limit = pyo.Constraint(expr=co2_expr <= e_star + delta)
+            self.model.cashflow_objective = pyo.Objective(
+                expr=self.__max_cashflow_expr__(), sense=pyo.maximize
+            )
+            self.__solve__(optimizer, solver, tee)
+
+            self.co2_emissions = pyo.value(co2_expr)
+        else:
+            raise ValueError(
+                f"Unknown goal '{self.goal}'. Allowed: 'max_cashflow', 'max_green_energy'."
+            )
+
         self.is_optimized = True
 
-        return self.model.objective()
+        return self.calculate_costs()
 
     def get_price_df(self) -> pd.DataFrame:
         price_columns = {
