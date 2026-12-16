@@ -6,6 +6,8 @@ import numpy as np
 import pandas as pd
 import pytest
 
+import battery_utility_calculator.battery_utility_calculator as buc_module
+import battery_utility_calculator.energy_costs_calculator as ecc_module
 from battery_utility_calculator.battery_utility_calculator import (
     Storage,
     calculate_bidding_curve,
@@ -751,3 +753,85 @@ def test_calculate_multiple_storage_worth_passes_rented_pv_grid_fee_through():
 
     difference = without_fee["worth"].iloc[1] - with_fee["worth"].iloc[1]
     assert np.isclose(difference, 0.07, atol=1e-3)
+
+
+def count_co2_fetches(monkeypatch) -> list:
+    """Replace the CO2 retrieval of the worth helpers and forbid any other one."""
+    calls = []
+
+    def fetch(index, hours_per_timestep=1):
+        calls.append(index)
+        return pd.Series([600.0, 100.0, 500.0], index=index)
+
+    def no_api(*args, **kwargs):
+        raise AssertionError("the API must not be asked per optimization")
+
+    monkeypatch.setattr(buc_module, "retrieve_co2_intensity", fetch)
+    monkeypatch.setattr(ecc_module.requests, "get", no_api)
+    return calls
+
+
+green_worth_inputs = dict(
+    eeg_prices=pd.Series([0, 0, 0], index=idx),
+    wholesale_market_prices=pd.Series([0, 0, 0], index=idx),
+    supplier_prices=pd.Series([0.1, 0.3, 0.4], index=idx),
+    solar_generation=pd.Series([0, 0, 0], index=idx),
+    demand=pd.Series([0, 0, 1], index=idx),
+    storage_use_cases=["home"],
+    goal="max_green_energy",
+    solver="appsi_highs",
+)
+
+
+def test_green_worth_fetches_co2_intensity_once(monkeypatch):
+    calls = count_co2_fetches(monkeypatch)
+
+    calculate_multiple_storage_worth(
+        baseline_storage=Storage(0, 1, 0),
+        storages_to_calculate=[Storage(1, 1, 1), Storage(2, 1, 2)],
+        community_market_prices=None,
+        **green_worth_inputs,
+    )
+    calculate_storage_worth(
+        baseline_storage=Storage(0, 1, 0),
+        storage_to_calculate=Storage(1, 1, 1),
+        community_market_prices=None,
+        **green_worth_inputs,
+    )
+
+    assert len(calls) == 2
+
+
+def test_green_worth_by_location_fetches_co2_intensity_once(monkeypatch):
+    calls = count_co2_fetches(monkeypatch)
+    locations = ["aachen", "juelich"]
+
+    calculate_multiple_storage_worth_by_location(
+        baseline_storage=Storage(0, 1, 0),
+        storages_to_calculate=[Storage(1, 1, 1)],
+        locations_to_calculate=locations,
+        community_market_prices={
+            location: pd.Series([0, 0, 0], index=idx) for location in locations
+        },
+        allow_community_to_home=False,
+        allow_community_to_storage=False,
+        allow_pv_to_community=False,
+        allow_storage_to_community=False,
+        **green_worth_inputs,
+    )
+
+    assert len(calls) == 1
+
+
+def test_given_co2_intensity_is_not_fetched(monkeypatch):
+    calls = count_co2_fetches(monkeypatch)
+
+    calculate_multiple_storage_worth(
+        baseline_storage=Storage(0, 1, 0),
+        storages_to_calculate=[Storage(1, 1, 1)],
+        community_market_prices=None,
+        co2_intensity=pd.Series([600.0, 100.0, 500.0], index=idx),
+        **green_worth_inputs,
+    )
+
+    assert calls == []

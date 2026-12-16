@@ -10,6 +10,7 @@ import pandas as pd
 import plotly.graph_objects as go
 import pytest
 
+import battery_utility_calculator.energy_costs_calculator as ecc_module
 from battery_utility_calculator.battery_utility_calculator import (
     DEFAULT_GRID_FEE_BETWEEN_LOCATIONS as BUC_DEFAULT_GRID_FEES,
 )
@@ -17,6 +18,7 @@ from battery_utility_calculator.energy_costs_calculator import (
     DEFAULT_GRID_FEE_BETWEEN_LOCATIONS,
     EnergyCostCalculator,
     Storage,
+    retrieve_co2_intensity,
 )
 
 idx_2 = pd.date_range("2025-01-01", freq="h", periods=2)
@@ -735,6 +737,79 @@ def test_unknown_goal_raises():
     calc = green_ecc("max_unicorns", [600, 100, 500])
     with pytest.raises(ValueError, match="Unknown goal"):
         calc.optimize(solver="highs")
+
+
+class FakeResponse:
+    def __init__(self, payload):
+        self.payload = payload
+
+    def raise_for_status(self):
+        pass
+
+    def json(self):
+        return self.payload
+
+
+def fake_co2_api(monkeypatch, values, start="2025-01-01", urls=None):
+    """Replace the co2map API by hourly ``values`` starting at ``start`` (UTC)."""
+    if values is None:
+        data = None
+    else:
+        times = pd.date_range(start, periods=len(values), freq="h", tz="UTC")
+        data = [
+            [time.strftime("%Y-%m-%dT%H:%M:%SZ"), value]
+            for time, value in zip(times, values)
+        ]
+
+    def get(url, timeout):
+        if urls is not None:
+            urls.append(url)
+        return FakeResponse({"Consumption-based Intensity (historical)": data})
+
+    monkeypatch.setattr(ecc_module.requests, "get", get)
+
+
+def test_retrieve_co2_intensity_holds_hourly_values_within_the_hour(monkeypatch):
+    urls = []
+    fake_co2_api(monkeypatch, [100, 200, 300], urls=urls)
+    index = pd.date_range("2025-01-01", freq="15min", periods=8)
+
+    co2 = retrieve_co2_intensity(index, hours_per_timestep=0.25)
+
+    assert (co2.index == index).all()
+    assert co2.tolist() == [100] * 4 + [200] * 4
+    assert "start=2025-01-01&end=2025-01-02" in urls[0]
+
+
+def test_retrieve_co2_intensity_averages_longer_timesteps(monkeypatch):
+    fake_co2_api(monkeypatch, [100, 200, 300, 400])
+    index = pd.date_range("2025-01-01", freq="2h", periods=2)
+
+    co2 = retrieve_co2_intensity(index, hours_per_timestep=2)
+
+    assert co2.tolist() == [150, 350]
+
+
+def test_retrieve_co2_intensity_raises_for_missing_values(monkeypatch):
+    fake_co2_api(monkeypatch, [100])
+    with pytest.raises(ValueError, match="missing for 2 timesteps"):
+        retrieve_co2_intensity(idx_3)
+
+
+def test_retrieve_co2_intensity_raises_without_data(monkeypatch):
+    fake_co2_api(monkeypatch, None)
+    with pytest.raises(RuntimeError, match="No CO2 intensity data"):
+        retrieve_co2_intensity(idx_3)
+
+
+def test_green_objective_fetches_co2_intensity_if_missing(monkeypatch):
+    urls = []
+    fake_co2_api(monkeypatch, [600, 100, 500], urls=urls)
+    calc = green_ecc("max_green_energy", [0, 0, 0], co2_intensity=None)
+
+    assert len(urls) == 1
+    assert calc.co2_intensity.tolist() == [600, 100, 500]
+    assert isinstance(calc.co2_intensity.index, pd.RangeIndex)
 
 
 def test_calculate_storage_worth_eeg_eligible():

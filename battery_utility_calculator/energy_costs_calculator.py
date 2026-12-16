@@ -52,6 +52,80 @@ DEFAULT_GRID_FEE_BETWEEN_LOCATIONS = {
 }
 
 
+CO2_INTENSITY_URL = "https://api.co2map.de/ConsumptionIntensityHistorical/"
+
+
+def _to_utc(date) -> pd.Timestamp:
+    """Timestamp in UTC; a naive timestamp is taken as UTC."""
+    date = pd.Timestamp(date)
+    if date.tzinfo is None:
+        return date.tz_localize("UTC")
+    return date.tz_convert("UTC")
+
+
+def retrieve_co2_intensity(
+    index: pd.DatetimeIndex, hours_per_timestep: int | float = 1
+) -> pd.Series:
+    """Fetch the historical CO2 intensity (g/kWh) for NRW from co2map.de.
+
+    The hourly values are mapped onto ``index``: within an hour they are held,
+    for timesteps longer than an hour they are averaged. A naive ``index`` is
+    taken as UTC. Fetch once and pass the result as ``co2_intensity`` to avoid
+    asking the API for every optimization.
+
+    Args:
+        index: Timesteps to return values for.
+        hours_per_timestep: Duration of one timestep in hours.
+
+    Returns:
+        CO2 intensity in g/kWh with ``index`` as index.
+
+    Raises:
+        RuntimeError: If the API cannot be reached or returns no data.
+        ValueError: If values are missing for some timesteps.
+    """
+    start = _to_utc(index[0])
+    end = _to_utc(index[-1]) + pd.Timedelta(days=1)
+    url = (
+        f"{CO2_INTENSITY_URL}"
+        f"?state=NW&country=DE&start={start:%Y-%m-%d}&end={end:%Y-%m-%d}"
+    )
+    try:
+        r = requests.get(url=url, timeout=30)
+        r.raise_for_status()
+        data = r.json()["Consumption-based Intensity (historical)"]
+    except (requests.RequestException, KeyError, ValueError) as err:
+        raise RuntimeError(f"Could not retrieve CO2 intensity from {url}") from err
+    if not data:
+        raise RuntimeError(f"No CO2 intensity data returned for {url}")
+
+    df = pd.DataFrame(data, columns=["time", "co2"])
+    hourly = pd.Series(
+        df["co2"].astype(float).to_numpy(),
+        index=pd.to_datetime(df["time"], utc=True),
+    )  # g/kWh
+
+    # bring the hourly values onto the model index
+    model_index = pd.DatetimeIndex([_to_utc(t) for t in index])
+    if hours_per_timestep <= 1:
+        # hourly value holds for every sub-step within that hour; a missing
+        # hour stays NaN instead of being filled from the previous one
+        co2 = pd.Series(
+            hourly.reindex(model_index.floor("h")).to_numpy(), index=model_index
+        )
+    else:
+        co2 = hourly.resample(f"{hours_per_timestep}h", origin=model_index[0]).mean()
+        co2 = co2.reindex(model_index)
+
+    if co2.isna().any():
+        missing = model_index[co2.isna().to_numpy()]
+        raise ValueError(
+            f"CO2 intensity missing for {len(missing)} timesteps, first at {missing[0]}"
+        )
+
+    return pd.Series(co2.to_numpy(), index=index, name="co2_intensity")
+
+
 class EnergyCostCalculator:
     def __init__(
         self,
@@ -337,58 +411,8 @@ class EnergyCostCalculator:
 
         return normalized_fees
 
-    def __infer_date__(self, date) -> pd.Timestamp:
-        """Timestamp in UTC; a naive timestamp is taken as UTC."""
-        date = pd.Timestamp(date)
-        if date.tzinfo is None:
-            return date.tz_localize("UTC")
-        return date.tz_convert("UTC")
-
     def __retrieve_co2_intensity__(self):
-        start = self.__infer_date__(self.original_start)
-        end = self.__infer_date__(self.original_end) + pd.Timedelta(days=1)
-        url = (
-            "https://api.co2map.de/ConsumptionIntensityHistorical/"
-            f"?state=NW&country=DE&start={start:%Y-%m-%d}&end={end:%Y-%m-%d}"
-        )
-        try:
-            r = requests.get(url=url, timeout=30)
-            r.raise_for_status()
-            data = r.json()["Consumption-based Intensity (historical)"]
-        except (requests.RequestException, KeyError, ValueError) as err:
-            raise RuntimeError(f"Could not retrieve CO2 intensity from {url}") from err
-        if not data:
-            raise RuntimeError(f"No CO2 intensity data returned for {url}")
-
-        df = pd.DataFrame(data, columns=["time", "co2"])
-        hourly = pd.Series(
-            df["co2"].astype(float).to_numpy(),
-            index=pd.to_datetime(df["time"], utc=True),
-        )  # g/kWh
-
-        # bring the hourly values onto the model index
-        model_index = pd.DatetimeIndex(
-            [self.__infer_date__(t) for t in self.original_index]
-        )
-        if self.hours_per_timestep <= 1:
-            # hourly value holds for every sub-step within that hour
-            co2 = (
-                hourly.reindex(hourly.index.union(model_index))
-                .ffill()
-                .reindex(model_index)
-            )
-        else:
-            co2 = hourly.resample(
-                f"{self.hours_per_timestep}h", origin=model_index[0]
-            ).mean()
-            co2 = co2.reindex(model_index)
-
-        if co2.isna().any():
-            missing = model_index[co2.isna().to_numpy()]
-            raise ValueError(
-                f"CO2 intensity missing for {len(missing)} timesteps, first at {missing[0]}"
-            )
-
+        co2 = retrieve_co2_intensity(self.original_index, self.hours_per_timestep)
         # positional index like all other prepared timeseries
         self.co2_intensity = pd.Series(
             co2.to_numpy(), index=pd.RangeIndex(len(self.timesteps))

@@ -12,6 +12,7 @@ from plotly.graph_objects import Figure
 from battery_utility_calculator import EnergyCostCalculator as ECC
 from battery_utility_calculator import Storage
 from battery_utility_calculator.electric_vehicle import ElectricVehicle
+from battery_utility_calculator.energy_costs_calculator import retrieve_co2_intensity
 
 DEFAULT_GRID_FEE_BETWEEN_LOCATIONS = {
     "juelich": {
@@ -69,6 +70,7 @@ def calculate_storage_worth(
     is_rented_storage: bool = False,
     eeg_eligible: bool = True,
     goal: str = "max_cashflow",
+    co2_intensity: pd.Series | None = None,
     discharge_penalty_per_kwh: float = 1e-6,
     cycle_cost_per_kwh: float = 0.0,
     electric_vehicle: ElectricVehicle | None = None,
@@ -101,6 +103,9 @@ def calculate_storage_worth(
         is_rented_storage (bool, optional): If True, grid fees follow tenant (buyer) flows; if False, storage-provider flows only. Defaults to False.
         rented_pv_grid_fee (float | None, optional): Grid fee in EUR/kWh on PV charged into a rented storage for later home use, applied only when ``is_rented_storage`` is True. ``None`` keeps charging every ``pv_to_storage`` use case at the location rate. Defaults to None.
         goal (str, optional): Optimization goal. Defaults to "max_cashflow".
+        co2_intensity (pd.Series | None, optional): CO2 intensity in g/kWh with the same
+            index as ``demand``, used by ``goal="max_green_energy"``. ``None`` fetches it
+            once for all runs via ``retrieve_co2_intensity``. Defaults to None.
         return_charge_timeseries (bool, optional): If True, returns dict with charge timeseries data.
             Default is False.
         return_soc_timeseries (bool, optional): If True, returns dict with SOC timeseries data.
@@ -119,6 +124,10 @@ def calculate_storage_worth(
             requested, returns worth as float. Otherwise a dict containing at least
             ``worth`` and additional fields depending on the flags.
     """
+
+    if goal == "max_green_energy" and co2_intensity is None:
+        # fetch once for the baseline and every storage instead of per optimization
+        co2_intensity = retrieve_co2_intensity(demand.index, hours_per_timestep)
 
     # calculate baseline cashflow
     baseline_ecc = ECC(
@@ -147,6 +156,7 @@ def calculate_storage_worth(
         is_rented_storage=is_rented_storage,
         eeg_eligible=eeg_eligible,
         goal=goal,
+        co2_intensity=co2_intensity,
         discharge_penalty_per_kwh=discharge_penalty_per_kwh,
         cycle_cost_per_kwh=cycle_cost_per_kwh,
         electric_vehicle=electric_vehicle,
@@ -180,6 +190,7 @@ def calculate_storage_worth(
         is_rented_storage=is_rented_storage,
         eeg_eligible=eeg_eligible,
         goal=goal,
+        co2_intensity=co2_intensity,
         discharge_penalty_per_kwh=discharge_penalty_per_kwh,
         cycle_cost_per_kwh=cycle_cost_per_kwh,
         electric_vehicle=electric_vehicle,
@@ -247,6 +258,7 @@ def calculate_multiple_storage_worth(
     is_rented_storage: bool = False,
     eeg_eligible: bool = True,
     goal: str = "max_cashflow",
+    co2_intensity: pd.Series | None = None,
     discharge_penalty_per_kwh: float = 1e-6,
     cycle_cost_per_kwh: float = 0.0,
     electric_vehicle: ElectricVehicle | None = None,
@@ -279,6 +291,9 @@ def calculate_multiple_storage_worth(
         is_rented_storage (bool, optional): If True, grid fees follow tenant (buyer) flows; if False, storage-provider flows only. Defaults to False.
         rented_pv_grid_fee (float | None, optional): Grid fee in EUR/kWh on PV charged into a rented storage for later home use, applied only when ``is_rented_storage`` is True. ``None`` keeps charging every ``pv_to_storage`` use case at the location rate. Defaults to None.
         goal (str, optional): Optimization goal. Defaults to "max_cashflow".
+        co2_intensity (pd.Series | None, optional): CO2 intensity in g/kWh with the same
+            index as ``demand``, used by ``goal="max_green_energy"``. ``None`` fetches it
+            once for all runs via ``retrieve_co2_intensity``. Defaults to None.
         return_charge_timeseries (bool, optional): If True, returns dict with charge timeseries data. Defaults to False.
         return_soc_timeseries (bool, optional): If True, returns dict with SOC timeseries data. Defaults to False.
         return_cashflows (bool, optional): If True, returns dict with cashflow results for each storage. Defaults to False.
@@ -318,6 +333,10 @@ def calculate_multiple_storage_worth(
         msg += "IDs are used to index storages_to_calc_cashflows dictionary"
         raise ValueError(msg)
 
+    if goal == "max_green_energy" and co2_intensity is None:
+        # fetch once for the baseline and every storage instead of per optimization
+        co2_intensity = retrieve_co2_intensity(demand.index, hours_per_timestep)
+
     # calculate baseline cashflow
     baseline_ecc = ECC(
         storage=baseline_storage,
@@ -345,6 +364,7 @@ def calculate_multiple_storage_worth(
         is_rented_storage=is_rented_storage,
         eeg_eligible=eeg_eligible,
         goal=goal,
+        co2_intensity=co2_intensity,
         discharge_penalty_per_kwh=discharge_penalty_per_kwh,
         cycle_cost_per_kwh=cycle_cost_per_kwh,
         electric_vehicle=electric_vehicle,
@@ -418,6 +438,7 @@ def calculate_multiple_storage_worth(
             is_rented_storage=is_rented_storage,
             eeg_eligible=eeg_eligible,
             goal=goal,
+            co2_intensity=co2_intensity,
             discharge_penalty_per_kwh=discharge_penalty_per_kwh,
             cycle_cost_per_kwh=cycle_cost_per_kwh,
             electric_vehicle=electric_vehicle,
@@ -499,6 +520,7 @@ def calculate_multiple_storage_worth_by_location(
     | None = DEFAULT_GRID_FEE_BETWEEN_LOCATIONS,
     eeg_eligible: bool = True,
     goal: str = "max_cashflow",
+    co2_intensity: pd.Series | None = None,
     discharge_penalty_per_kwh: float = 1e-6,
     cycle_cost_per_kwh: float = 0.0,
     electric_vehicle: ElectricVehicle | None = None,
@@ -516,7 +538,14 @@ def calculate_multiple_storage_worth_by_location(
     fixed here, setting it charges PV kept for home use at that rate in every location.
 
     ``electric_vehicle`` is passed through unchanged; the EV stays at the household.
+
+    ``co2_intensity`` is fetched once for all locations if it is ``None`` and
+    ``goal="max_green_energy"``.
     """
+    if goal == "max_green_energy" and co2_intensity is None:
+        # fetch once for all locations instead of per optimization
+        co2_intensity = retrieve_co2_intensity(demand.index, hours_per_timestep)
+
     rows = []
     for location in locations_to_calculate:
         worth_result = calculate_multiple_storage_worth(
@@ -546,6 +575,7 @@ def calculate_multiple_storage_worth_by_location(
             is_rented_storage=True,
             eeg_eligible=eeg_eligible,
             goal=goal,
+            co2_intensity=co2_intensity,
             discharge_penalty_per_kwh=discharge_penalty_per_kwh,
             cycle_cost_per_kwh=cycle_cost_per_kwh,
             electric_vehicle=electric_vehicle,
