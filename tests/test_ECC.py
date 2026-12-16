@@ -10,6 +10,7 @@ import pandas as pd
 import plotly.graph_objects as go
 import pytest
 
+import battery_utility_calculator.energy_costs_calculator as ecc_module
 from battery_utility_calculator.battery_utility_calculator import (
     DEFAULT_GRID_FEE_BETWEEN_LOCATIONS as BUC_DEFAULT_GRID_FEES,
 )
@@ -17,6 +18,7 @@ from battery_utility_calculator.energy_costs_calculator import (
     DEFAULT_GRID_FEE_BETWEEN_LOCATIONS,
     EnergyCostCalculator,
     Storage,
+    retrieve_co2_intensity,
 )
 
 idx_2 = pd.date_range("2025-01-01", freq="h", periods=2)
@@ -628,107 +630,199 @@ def test_ECC_soc_end():
     assert soc_df.loc["2025-01-01 02:00:00", "soc_home"] == 0
 
 
-def test_green_objective_prefers_direct_pv_to_home():
-    # PV matches demand exactly -> should be consumed directly
-    calc = EnergyCostCalculator(
-        storage=Storage(id=0, c_rate=1, volume=0),
+def green_ecc(goal, co2, storage=None, **kwargs):
+    # 3 steps: t0 cheap + dirty, t1 expensive + clean, t2 demand
+    params = dict(
+        storage=storage if storage is not None else Storage(id=1, c_rate=1, volume=1),
         eeg_prices=pd.Series([0, 0, 0], index=idx_3),
         wholesale_market_prices=pd.Series([0, 0, 0], index=idx_3),
-        community_market_prices={"aachen": pd.Series([0, 0, 0], index=idx_3)},
-        supplier_prices=pd.Series([1, 1, 1], index=idx_3),
-        solar_generation=pd.Series([1, 1, 1], index=idx_3),
-        demand=pd.Series([1, 1, 1], index=idx_3),
-        goal="max_green_energy",
-        allow_community_to_home=False,
-        allow_community_to_storage=False,
-        allow_pv_to_community=False,
-        allow_storage_to_community=False,
-        allow_pv_to_wholesale=True,
+        community_market_prices=None,
+        supplier_prices=pd.Series([0.1, 0.3, 0.4], index=idx_3),
+        solar_generation=pd.Series([0, 0, 0], index=idx_3),
+        demand=pd.Series([0, 0, 1], index=idx_3),
+        storage_use_cases=["home"],
+        goal=goal,
+        co2_intensity=pd.Series(co2, index=idx_3, dtype=float),
     )
-    calc.optimize(solver="highs")
+    params.update(kwargs)
+    return EnergyCostCalculator(**params)
+
+
+def supplier_emissions(calc, co2):
     flows = calc.get_energy_flows()
+    imports = flows["supplier_to_home"] + flows["supplier_to_storage"]
+    return float((imports.to_numpy() * np.asarray(co2, dtype=float)).sum())
 
-    assert (flows["pv_to_home"].values == [1, 1, 1]).all()
+
+def test_green_objective_charges_in_clean_hours():
+    co2 = [600, 100, 500]
+    green = green_ecc("max_green_energy", co2)
+    green_costs = green.optimize(solver="highs")
+    cashflow = green_ecc("max_cashflow", co2)
+    cashflow_costs = cashflow.optimize(solver="highs")
+
+    green_flows = green.get_energy_flows()
+    cashflow_flows = cashflow.get_energy_flows()
+
+    # green charges in the clean hour, cashflow in the cheap one; the tiny
+    # stage-2 tolerance may still be spent on cheap power
+    assert np.isclose(green_flows["supplier_to_storage"].iloc[0], 0, atol=1e-4)
+    assert green_flows["supplier_to_storage"].iloc[1] > 0.9
+    assert cashflow_flows["supplier_to_storage"].iloc[0] > 0.9
+    # charge losses cap the SOC after t0 at 0.98 kWh; only the rest is topped up
+    assert cashflow_flows["supplier_to_storage"].iloc[1] < 0.05
+
+    # green pays more and emits less
+    assert green_costs < cashflow_costs
+    assert supplier_emissions(green, co2) < supplier_emissions(cashflow, co2)
 
 
-def test_green_objective_stores_pv_for_later_home_use():
-    # PV available at t=0, demand at t=1 -> with storage, PV should be stored for 'home'
-    # although storage could be used for wholesale operation
-    calc = EnergyCostCalculator(
-        storage=Storage(id=0, c_rate=1, volume=1),
-        eeg_prices=pd.Series([0, 0, 0], index=idx_3),
-        wholesale_market_prices=pd.Series([-10, 10, 0], index=idx_3),
-        community_market_prices={"aachen": pd.Series([0, 0, 0], index=idx_3)},
-        supplier_prices=pd.Series([0, 0, 0], index=idx_3),
-        solar_generation=pd.Series([1, 0, 0], index=idx_3),
-        demand=pd.Series([0, 1, 0], index=idx_3),
-        wholesale_fee=0,
-        goal="max_green_energy",
-        allow_community_to_home=False,
-        allow_community_to_storage=False,
-        allow_pv_to_community=False,
-        allow_storage_to_community=False,
-        allow_pv_to_wholesale=True,
+def test_green_objective_picks_cheapest_schedule_with_flat_co2():
+    # lossless storage and flat CO2: every schedule is equally green, so the
+    # second stage has to end up at the cashflow optimum
+    storage = Storage(
+        id=1, c_rate=1, volume=1, charge_efficiency=1, discharge_efficiency=1
     )
-    calc.optimize(solver="highs")
-    flows = calc.get_energy_flows()
+    green = green_ecc("max_green_energy", [400, 400, 400], storage=storage)
+    cashflow = green_ecc("max_cashflow", [400, 400, 400], storage=storage)
 
-    # PV at t=0 should be sent to storage for home use
-    assert flows["pv_to_storage_for_home"].iloc[0] == 1
-    # storage should discharge to home at t=1 to cover demand
-    assert round(flows["storage_to_home"].iloc[1], 0) == 1
-    # costs should be 0, as demand can be met by solar generation
-    assert round(calc.calculate_costs(), 0) == 0
-
-    calc = EnergyCostCalculator(
-        storage=Storage(id=0, c_rate=1, volume=1),
-        eeg_prices=pd.Series([0, 0, 0], index=idx_3),
-        wholesale_market_prices=pd.Series([-10, 10, 0], index=idx_3),
-        community_market_prices={"aachen": pd.Series([0, 0, 0], index=idx_3)},
-        supplier_prices=pd.Series([0, 0, 0], index=idx_3),
-        solar_generation=pd.Series([1, 0, 0], index=idx_3),
-        demand=pd.Series([0, 1, 0], index=idx_3),
-        wholesale_fee=0,
-        goal="max_cashflow",
-        allow_community_to_home=False,
-        allow_community_to_storage=False,
-        allow_pv_to_community=False,
-        allow_storage_to_community=False,
-        allow_pv_to_wholesale=True,
+    assert np.isclose(
+        green.optimize(solver="highs"), cashflow.optimize(solver="highs"), atol=1e-4
     )
+
+
+def test_green_objective_treats_community_as_co2_free():
+    def calc(goal):
+        return green_ecc(
+            goal,
+            [400, 400, 400],
+            storage=Storage(id=0, c_rate=1, volume=0),
+            demand=pd.Series([1, 1, 1], index=idx_3),
+            community_market_prices=community_prices(idx_3, values=[0.5] * 3),
+        )
+
+    green = calc("max_green_energy")
+    green_costs = green.optimize(solver="highs")
+    cashflow = calc("max_cashflow")
+    cashflow_costs = cashflow.optimize(solver="highs")
+
+    # community is dearer than the supplier, but carries no CO2
+    green_flows = green.get_energy_flows()
+    assert np.allclose(green_flows["community_to_home"], 1, atol=1e-6)
+    assert np.allclose(green_flows["supplier_to_home"], 0, atol=1e-6)
+    assert np.allclose(cashflow.get_energy_flows()["supplier_to_home"], 1, atol=1e-6)
+    assert np.isclose(green.co2_emissions, 0, atol=1e-6)
+    assert green_costs < cashflow_costs
+
+
+def test_green_objective_reports_emissions_and_returns_eur():
+    co2 = [600, 100, 500]
+    calc = green_ecc("max_green_energy", co2)
+    costs = calc.optimize(solver="highs")
+
+    # optimize returns the cashflow in EUR, not the CO2 objective value
+    assert np.isclose(costs, calc.calculate_costs())
+    assert costs < 0
+    assert np.isclose(calc.co2_emissions, supplier_emissions(calc, co2), atol=1e-4)
+
+
+def test_green_objective_can_only_be_optimized_once():
+    calc = green_ecc("max_green_energy", [600, 100, 500])
     calc.optimize(solver="highs")
-    # use wholesale operation if goal is set to max cashflow
-    assert round(calc.calculate_costs(), 0) == 20
+    with pytest.raises(RuntimeError, match="only be optimized once"):
+        calc.optimize(solver="highs")
 
 
-def test_green_objective_respects_no_home_use_case():
-    # if 'home' use-case is not present, only direct pv_to_home is considered
-    calc = EnergyCostCalculator(
-        storage=Storage(id=0, c_rate=1, volume=1),
-        eeg_prices=pd.Series([20, 0, 0], index=idx_3),
-        wholesale_market_prices=pd.Series([0, 0, 0], index=idx_3),
-        community_market_prices={"aachen": pd.Series([0, 0, 0], index=idx_3)},
-        supplier_prices=pd.Series([1, 1, 1], index=idx_3),
-        solar_generation=pd.Series([1, 0, 0], index=idx_3),
-        demand=pd.Series([0, 1, 0], index=idx_3),
-        storage_use_cases=["eeg"],
-        goal="max_green_energy",
-        allow_community_to_home=False,
-        allow_community_to_storage=False,
-        allow_pv_to_community=False,
-        allow_storage_to_community=False,
-        allow_pv_to_wholesale=True,
-    )
+def test_unknown_goal_raises():
+    calc = green_ecc("max_unicorns", [600, 100, 500])
+    with pytest.raises(ValueError, match="Unknown goal"):
+        calc.optimize(solver="highs")
+
+
+def test_cashflow_reports_emissions_with_co2_intensity():
+    co2 = [600, 100, 500]
+    calc = green_ecc("max_cashflow", co2)
     calc.optimize(solver="highs")
-    costs = calc.calculate_costs()
-    flows = calc.get_energy_flows()
+    assert np.isclose(calc.co2_emissions, supplier_emissions(calc, co2), atol=1e-4)
 
-    # since no 'home' storage use-case exists, pv should not be put into storage
-    assert flows["pv_to_storage_for_home"].sum() == 0
-    assert (flows["pv_to_eeg"].round(3) == [1, 0, 0]).all()
-    assert (flows["pv_to_storage_for_home"].round(3) == [0, 0, 0]).all()
-    assert (flows["storage_to_home"].round(3) == [0, 0, 0]).all()
-    assert round(costs, 0) == 19
+
+def test_cashflow_reports_no_emissions_without_co2_intensity():
+    calc = green_ecc("max_cashflow", [0, 0, 0], co2_intensity=None)
+    calc.optimize(solver="highs")
+    assert calc.co2_emissions is None
+
+
+class FakeResponse:
+    def __init__(self, payload):
+        self.payload = payload
+
+    def raise_for_status(self):
+        pass
+
+    def json(self):
+        return self.payload
+
+
+def fake_co2_api(monkeypatch, values, start="2025-01-01", urls=None):
+    """Replace the co2map API by hourly ``values`` starting at ``start`` (UTC)."""
+    if values is None:
+        data = None
+    else:
+        times = pd.date_range(start, periods=len(values), freq="h", tz="UTC")
+        data = [
+            [time.strftime("%Y-%m-%dT%H:%M:%SZ"), value]
+            for time, value in zip(times, values)
+        ]
+
+    def get(url, timeout):
+        if urls is not None:
+            urls.append(url)
+        return FakeResponse({"Consumption-based Intensity (historical)": data})
+
+    monkeypatch.setattr(ecc_module.requests, "get", get)
+
+
+def test_retrieve_co2_intensity_holds_hourly_values_within_the_hour(monkeypatch):
+    urls = []
+    fake_co2_api(monkeypatch, [100, 200, 300], urls=urls)
+    index = pd.date_range("2025-01-01", freq="15min", periods=8)
+
+    co2 = retrieve_co2_intensity(index, hours_per_timestep=0.25)
+
+    assert (co2.index == index).all()
+    assert co2.tolist() == [100] * 4 + [200] * 4
+    assert "start=2025-01-01&end=2025-01-02" in urls[0]
+
+
+def test_retrieve_co2_intensity_averages_longer_timesteps(monkeypatch):
+    fake_co2_api(monkeypatch, [100, 200, 300, 400])
+    index = pd.date_range("2025-01-01", freq="2h", periods=2)
+
+    co2 = retrieve_co2_intensity(index, hours_per_timestep=2)
+
+    assert co2.tolist() == [150, 350]
+
+
+def test_retrieve_co2_intensity_raises_for_missing_values(monkeypatch):
+    fake_co2_api(monkeypatch, [100])
+    with pytest.raises(ValueError, match="missing for 2 timesteps"):
+        retrieve_co2_intensity(idx_3)
+
+
+def test_retrieve_co2_intensity_raises_without_data(monkeypatch):
+    fake_co2_api(monkeypatch, None)
+    with pytest.raises(RuntimeError, match="No CO2 intensity data"):
+        retrieve_co2_intensity(idx_3)
+
+
+def test_green_objective_fetches_co2_intensity_if_missing(monkeypatch):
+    urls = []
+    fake_co2_api(monkeypatch, [600, 100, 500], urls=urls)
+    calc = green_ecc("max_green_energy", [0, 0, 0], co2_intensity=None)
+
+    assert len(urls) == 1
+    assert calc.co2_intensity.tolist() == [600, 100, 500]
+    assert isinstance(calc.co2_intensity.index, pd.RangeIndex)
 
 
 def test_calculate_storage_worth_eeg_eligible():

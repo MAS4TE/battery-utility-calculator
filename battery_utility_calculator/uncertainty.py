@@ -104,6 +104,7 @@ class Scenario:
     eeg_prices: pd.Series
     wholesale_market_prices: pd.Series
     community_market_prices: dict[str, pd.Series] | None = None
+    co2_intensity: pd.Series | None = None
 
     def to_ecc_kwargs(self) -> dict:
         """Keyword arguments for ``EnergyCostCalculator`` and the worth helpers."""
@@ -114,6 +115,7 @@ class Scenario:
             "eeg_prices": self.eeg_prices,
             "wholesale_market_prices": self.wholesale_market_prices,
             "community_market_prices": self.community_market_prices,
+            "co2_intensity": self.co2_intensity,
         }
 
 
@@ -255,6 +257,7 @@ def sample_scenarios(
     eeg_prices: pd.Series,
     wholesale_market_prices: pd.Series,
     community_market_prices: dict[str, pd.Series] | None = None,
+    co2_intensity: pd.Series | None = None,
     *,
     n_scenarios: int = 100,
     relative_std: dict[str, float] | None = None,
@@ -271,7 +274,8 @@ def sample_scenarios(
     across quantities and follow an AR(1) process over time.
 
     ``eeg_prices`` are passed through unchanged - the feed-in tariff is fixed by
-    law and carries no forecast uncertainty.
+    law and carries no forecast uncertainty. ``co2_intensity`` is passed through
+    unchanged as well, as historical values are used.
 
     All locations in ``community_market_prices`` share one disturbance, since
     neighbouring local markets are assumed to move together. Model separate
@@ -285,6 +289,7 @@ def sample_scenarios(
         eeg_prices: EEG prices in EUR per kWh, used unchanged.
         wholesale_market_prices: Base wholesale prices in EUR per kWh.
         community_market_prices: Base community prices per location, or ``None``.
+        co2_intensity: CO2 intensity in g/kWh, used unchanged, or ``None``.
         n_scenarios: Number of scenarios to draw.
         relative_std: Relative standard deviation per quantity, overriding
             ``DEFAULT_RELATIVE_STD``. For prices it refers to the mean magnitude
@@ -380,6 +385,7 @@ def sample_scenarios(
                     "wholesale_market_prices", wholesale_market_prices
                 ),
                 community_market_prices=sampled_community,
+                co2_intensity=None if co2_intensity is None else co2_intensity.copy(),
             )
         )
 
@@ -430,7 +436,8 @@ def calculate_storage_worth_distribution(
         solver: Which solver to use. Defaults to "gurobi".
 
     All remaining arguments are passed to ``calculate_multiple_storage_worth``
-    unchanged; the timeseries come from each scenario.
+    unchanged; the timeseries come from each scenario. Scenarios without a
+    ``co2_intensity`` share one fetched series if ``goal="max_green_energy"``.
 
     Returns:
         One row per scenario and storage, including the baseline row of every
@@ -445,6 +452,9 @@ def calculate_storage_worth_distribution(
     from battery_utility_calculator.battery_utility_calculator import (
         calculate_multiple_storage_worth,
     )
+    from battery_utility_calculator.energy_costs_calculator import (
+        retrieve_co2_intensity,
+    )
 
     if len(scenarios) == 0:
         raise ValueError("scenarios must not be empty.")
@@ -453,12 +463,24 @@ def calculate_storage_worth_distribution(
             msg = f"scenarios[{position}] has to be a Scenario, got {type(scenario).__name__}."
             raise TypeError(msg)
 
+    # fetch once for all scenarios instead of per optimization
+    shared_co2 = None
+    if goal == "max_green_energy" and any(
+        scenario.co2_intensity is None for scenario in scenarios
+    ):
+        shared_co2 = retrieve_co2_intensity(
+            scenarios[0].demand.index, hours_per_timestep
+        )
+
     per_scenario = []
     for position, scenario in enumerate(scenarios):
+        timeseries = scenario.to_ecc_kwargs()
+        if timeseries["co2_intensity"] is None:
+            timeseries["co2_intensity"] = shared_co2
         worth_df = calculate_multiple_storage_worth(
             baseline_storage=baseline_storage,
             storages_to_calculate=storages_to_calculate,
-            **scenario.to_ecc_kwargs(),
+            **timeseries,
             hours_per_timestep=hours_per_timestep,
             storage_use_cases=storage_use_cases,
             allow_community_to_home=allow_community_to_home,
@@ -552,6 +574,8 @@ def summarize_worth_distribution(
     )
     for quantile in quantiles:
         summary[_quantile_column(quantile)] = grouped["worth"].quantile(quantile)
+    if "co2_avoided" in worth_distribution.columns:
+        summary["co2_avoided_mean"] = grouped["co2_avoided"].mean()
 
     # a single scenario has no spread, which pandas reports as NaN
     summary["worth_std"] = summary["worth_std"].fillna(0.0)

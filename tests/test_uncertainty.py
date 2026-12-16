@@ -7,6 +7,7 @@ import pandas as pd
 import plotly.graph_objects as go
 import pytest
 
+import battery_utility_calculator.energy_costs_calculator as ecc_module
 from battery_utility_calculator import Storage, calculate_bidding_curve
 from battery_utility_calculator.uncertainty import (
     DEFAULT_PERSISTENCE_HOURS,
@@ -841,3 +842,47 @@ def test_nan_outside_the_community_market_is_rejected_when_sampling():
 
     with pytest.raises(ValueError, match="supplier_prices"):
         sample_scenarios(**inputs, n_scenarios=1, seed=0)
+
+
+def test_co2_intensity_is_passed_through_unchanged():
+    co2 = pd.Series([600.0, 100.0, 500.0], index=idx_3)
+    scenarios = sample_scenarios(
+        **flat_inputs(idx_3), co2_intensity=co2, n_scenarios=3, seed=1
+    )
+    for scenario in scenarios:
+        pd.testing.assert_series_equal(scenario.co2_intensity, co2)
+        assert scenario.to_ecc_kwargs()["co2_intensity"] is scenario.co2_intensity
+
+
+def test_green_distribution_fetches_co2_intensity_once(monkeypatch):
+    calls = []
+
+    def fetch(index, hours_per_timestep=1):
+        calls.append(index)
+        return pd.Series([600.0, 100.0, 500.0], index=index)
+
+    def no_api(*args, **kwargs):
+        raise AssertionError("the API must not be asked per optimization")
+
+    monkeypatch.setattr(ecc_module, "retrieve_co2_intensity", fetch)
+    monkeypatch.setattr(ecc_module.requests, "get", no_api)
+
+    scenarios = sample_scenarios(**worth_inputs(idx_3), n_scenarios=3, seed=1)
+    run_distribution(scenarios, goal="max_green_energy")
+
+    assert len(calls) == 1
+
+
+def test_summary_reports_mean_avoided_co2():
+    scenarios = sample_scenarios(
+        **worth_inputs(idx_3),
+        co2_intensity=pd.Series([600.0, 100.0, 500.0], index=idx_3),
+        n_scenarios=3,
+        seed=1,
+    )
+    distribution = run_distribution(scenarios, goal="max_green_energy")
+    summary = summarize_worth_distribution(distribution)
+
+    assert "co2_avoided_mean" in summary.columns
+    baseline = summary.loc[summary["volume"] == 0, "co2_avoided_mean"]
+    assert np.allclose(baseline, 0)

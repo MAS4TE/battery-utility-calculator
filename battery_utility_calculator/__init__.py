@@ -8,6 +8,7 @@ from battery_utility_calculator.electric_vehicle import (
 )
 from battery_utility_calculator.energy_costs_calculator import (
     EnergyCostCalculator as EnergyCostCalculator,
+    retrieve_co2_intensity as retrieve_co2_intensity,
 )
 from battery_utility_calculator.uncertainty import (
     DEFAULT_CORRELATIONS as DEFAULT_CORRELATIONS,
