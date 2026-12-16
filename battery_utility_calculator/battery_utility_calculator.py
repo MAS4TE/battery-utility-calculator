@@ -122,7 +122,8 @@ def calculate_storage_worth(
     Returns:
         float or dict: If no return flags are
             requested, returns worth as float. Otherwise a dict containing at least
-            ``worth`` and additional fields depending on the flags.
+            ``worth`` and additional fields depending on the flags, plus ``co2_avoided``
+            (baseline minus storage emissions) when CO2 emissions are known.
     """
 
     if goal == "max_green_energy" and co2_intensity is None:
@@ -203,6 +204,10 @@ def calculate_storage_worth(
     # prepare optional outputs
     if return_charge_timeseries or return_soc_timeseries or return_cashflows:
         result = {"worth": storage_worth}
+        if baseline_ecc.co2_emissions is not None:
+            result["co2_avoided"] = (
+                baseline_ecc.co2_emissions - to_calc_ecc.co2_emissions
+            )
 
         if return_charge_timeseries:
             # Get storage charge timeseries for both
@@ -309,7 +314,10 @@ def calculate_multiple_storage_worth(
         pd.DataFrame or dict: If no return flag is set, returns a DataFrame with the storage
         parameters plus ``cashflow``, ``worth`` and ``location``. ``cashflow`` is the optimized
         objective value, so revenues are positive and expenses negative; ``worth`` is the
-        difference to the baseline cashflow. ``location`` is the storage location. If any return
+        difference to the baseline cashflow. ``location`` is the storage location. With a known
+        CO2 intensity (always for ``goal="max_green_energy"``) there are also ``co2_emissions``
+        and ``co2_avoided`` (baseline minus storage emissions, positive if the storage saves
+        CO2), in the unit of ``co2_intensity`` times kWh (g for the co2map data). If any return
         flag is True, a dict is returned with ``results_df``
         plus the requested additional information.
     """
@@ -395,8 +403,7 @@ def calculate_multiple_storage_worth(
         "worth",
         "location",
     ]
-    df = pd.DataFrame(columns=columns)
-    df.loc[0, columns] = [
+    baseline_row = [
         baseline_storage.id,
         baseline_storage.c_rate,
         baseline_storage.volume,
@@ -406,6 +413,14 @@ def calculate_multiple_storage_worth(
         0,
         reported_location,
     ]
+    # only with a known CO2 intensity, so the columns never hold NaN
+    baseline_co2 = baseline_ecc.co2_emissions
+    has_co2 = baseline_co2 is not None
+    if has_co2:
+        columns += ["co2_emissions", "co2_avoided"]
+        baseline_row += [baseline_co2, 0.0]
+    df = pd.DataFrame(columns=columns)
+    df.loc[0, columns] = baseline_row
 
     storages_charge = {}
     storages_soc = {}
@@ -455,6 +470,9 @@ def calculate_multiple_storage_worth(
         stor_df["cashflow"] = [cashflow]
         stor_df["worth"] = [storage_worth]
         stor_df["location"] = [reported_location]
+        if has_co2:
+            stor_df["co2_emissions"] = [ecc.co2_emissions]
+            stor_df["co2_avoided"] = [baseline_co2 - ecc.co2_emissions]
 
         df = pd.concat([df, stor_df], ignore_index=True)
         df["worth"] = df["worth"].astype(float)
@@ -463,6 +481,9 @@ def calculate_multiple_storage_worth(
         df["volume"] = df["volume"].astype(float)
         df["charge_efficiency"] = df["charge_efficiency"].astype(float)
         df["discharge_efficiency"] = df["discharge_efficiency"].astype(float)
+        if has_co2:
+            df["co2_emissions"] = df["co2_emissions"].astype(float)
+            df["co2_avoided"] = df["co2_avoided"].astype(float)
 
         if return_charge_timeseries:
             storages_charge[storage.id] = ecc.get_storage_charge_timeseries_df()
@@ -665,7 +686,9 @@ def calculate_bidding_curve(
     else:
         raise ValueError("buy_or_sell_side has to be either 'buyer' or 'seller'")
 
-    numeric_cols = [col for col in df.columns if col != "location"]
+    # only volume and worth feed the curve; further columns such as co2_avoided
+    # must not change it (diff().dropna() would drop rows on their NaN)
+    numeric_cols = ["volume", "worth"]
 
     def _diff_to_marginal_steps(location_df: pd.DataFrame) -> pd.DataFrame:
         location_df = location_df.sort_values("volume", ascending=ascending)

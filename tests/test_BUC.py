@@ -835,3 +835,53 @@ def test_given_co2_intensity_is_not_fetched(monkeypatch):
     )
 
     assert calls == []
+
+
+def test_green_worth_reports_avoided_co2():
+    co2 = pd.Series([600.0, 100.0, 500.0], index=idx)
+    result = calculate_multiple_storage_worth(
+        baseline_storage=Storage(0, 1, 0),
+        storages_to_calculate=[Storage(1, 1, 1)],
+        community_market_prices=None,
+        co2_intensity=co2,
+        **green_worth_inputs,
+    )
+
+    baseline = result.loc[result["volume"] == 0].iloc[0]
+    storage = result.loc[result["volume"] == 1].iloc[0]
+    # without storage the demand at t2 is covered at 500 g/kWh
+    assert np.isclose(baseline["co2_emissions"], 500, atol=1e-4)
+    assert baseline["co2_avoided"] == 0
+    # the storage shifts it into the 100 g/kWh hour
+    assert np.isclose(
+        storage["co2_avoided"],
+        baseline["co2_emissions"] - storage["co2_emissions"],
+    )
+    assert storage["co2_avoided"] > 300
+
+    # the extra columns leave the bidding curve untouched
+    curve = calculate_bidding_curve(result, buy_or_sell_side="buyer")
+    assert len(curve) == 1
+    assert np.isclose(curve["marginal_price"].iloc[0], storage["worth"])
+
+
+def test_cashflow_worth_has_no_co2_columns_without_co2_intensity():
+    result = calculate_multiple_storage_worth(
+        baseline_storage=Storage(0, 1, 0),
+        storages_to_calculate=[Storage(1, 1, 1)],
+        community_market_prices=None,
+        **{**green_worth_inputs, "goal": "max_cashflow"},
+    )
+    assert "co2_avoided" not in result.columns
+
+
+def test_single_green_worth_reports_avoided_co2():
+    result = calculate_storage_worth(
+        baseline_storage=Storage(0, 1, 0),
+        storage_to_calculate=Storage(1, 1, 1),
+        community_market_prices=None,
+        co2_intensity=pd.Series([600.0, 100.0, 500.0], index=idx),
+        return_cashflows=True,
+        **green_worth_inputs,
+    )
+    assert result["co2_avoided"] > 300

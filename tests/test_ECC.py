@@ -739,6 +739,19 @@ def test_unknown_goal_raises():
         calc.optimize(solver="highs")
 
 
+def test_cashflow_reports_emissions_with_co2_intensity():
+    co2 = [600, 100, 500]
+    calc = green_ecc("max_cashflow", co2)
+    calc.optimize(solver="highs")
+    assert np.isclose(calc.co2_emissions, supplier_emissions(calc, co2), atol=1e-4)
+
+
+def test_cashflow_reports_no_emissions_without_co2_intensity():
+    calc = green_ecc("max_cashflow", [0, 0, 0], co2_intensity=None)
+    calc.optimize(solver="highs")
+    assert calc.co2_emissions is None
+
+
 class FakeResponse:
     def __init__(self, payload):
         self.payload = payload

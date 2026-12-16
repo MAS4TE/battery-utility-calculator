@@ -871,3 +871,18 @@ def test_green_distribution_fetches_co2_intensity_once(monkeypatch):
     run_distribution(scenarios, goal="max_green_energy")
 
     assert len(calls) == 1
+
+
+def test_summary_reports_mean_avoided_co2():
+    scenarios = sample_scenarios(
+        **worth_inputs(idx_3),
+        co2_intensity=pd.Series([600.0, 100.0, 500.0], index=idx_3),
+        n_scenarios=3,
+        seed=1,
+    )
+    distribution = run_distribution(scenarios, goal="max_green_energy")
+    summary = summarize_worth_distribution(distribution)
+
+    assert "co2_avoided_mean" in summary.columns
+    baseline = summary.loc[summary["volume"] == 0, "co2_avoided_mean"]
+    assert np.allclose(baseline, 0)

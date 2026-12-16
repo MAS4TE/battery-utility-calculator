@@ -574,6 +574,8 @@ def summarize_worth_distribution(
     )
     for quantile in quantiles:
         summary[_quantile_column(quantile)] = grouped["worth"].quantile(quantile)
+    if "co2_avoided" in worth_distribution.columns:
+        summary["co2_avoided_mean"] = grouped["co2_avoided"].mean()
 
     # a single scenario has no spread, which pandas reports as NaN
     summary["worth_std"] = summary["worth_std"].fillna(0.0)

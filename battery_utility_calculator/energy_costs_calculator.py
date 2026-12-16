@@ -291,6 +291,9 @@ class EnergyCostCalculator:
             self.__check_ev_feasibility__()
 
         self.is_optimized = False
+        # CO2 emissions of the supplier imports after optimize(), in the unit of
+        # co2_intensity times kWh (g for the co2map data); None without co2_intensity
+        self.co2_emissions = None
 
         self.model = pyo.ConcreteModel()
         self.__set_model_variables__()
@@ -1657,6 +1660,8 @@ class EnergyCostCalculator:
 
         if self.goal == "max_cashflow":
             self.__solve__(optimizer, solver, tee)
+            if self.co2_intensity is not None:
+                self.co2_emissions = pyo.value(self.__co2_expr__())
 
         elif self.goal == "max_green_energy":
             if self.is_optimized:
